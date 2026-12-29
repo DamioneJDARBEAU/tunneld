@@ -215,7 +215,7 @@ jobs:
       - name: Replace the preview
         run: |
           rm -rf got/source-* got/windows-programs
-          mkdir up && find got -type f -exec cp {} up/ \;
+          mkdir up && find got -type f -size +0 -exec cp {} up/ \;
           (cd up && sha256sum -- *.exe *.pkg *.deb *.apk > checksums.txt 2>/dev/null || true)
           for old in $(gh api "repos/$GH_REPO/releases" --jq '.[] | select(.draft and (.name | startswith("Preview"))) | .id'); do
             gh api -X DELETE "repos/$GH_REPO/releases/$old"
