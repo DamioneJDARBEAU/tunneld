@@ -1,0 +1,63 @@
+name: Follow upstream and release
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Is there a new upstream version?
+        id: next
+        run: |
+          tests/next-version.sh
+          gh api repos/netbirdio/netbird/releases?per_page=40 > releases.json
+          last=$(gh release view --json tagName --jq .tagName 2>/dev/null || echo v0.0.0)
+          echo "version=$(release/next-version.sh "$last" releases.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        if: steps.next.outputs.version != ''
+        with:
+          go-version: stable
+          cache: false
+      - name: Build, test and sign
+        if: steps.next.outputs.version != ''
+        env:
+          SIGNING_KEYS: ${{ secrets.SIGNING_KEYS }}
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq tcpdump iproute2 iputils-ping
+          export KEYS="$RUNNER_TEMP/keys"
+          mkdir -m 700 "$KEYS"
+          base64 -d <<< "$SIGNING_KEYS" | tar -xz -C "$KEYS"
+          sudo --preserve-env=KEYS,CI env "PATH=$PATH" release/build.sh "$VERSION" out
+          sudo rm -rf "$KEYS"
+          sudo chown -R "$USER" out
+      - name: Publish
+        if: steps.next.outputs.version != ''
+        env:
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          tar -C out -czf "site_$VERSION.tar.gz" releases signatures checksums.txt
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "tunnelD $VERSION" \
+            --notes "Built from NetBird v$VERSION (https://github.com/netbirdio/netbird/tree/v$VERSION) with the rebranding tool in this repository." \
+            out/releases/v"$VERSION"/* out/checksums.txt "site_$VERSION.tar.gz"
+      - name: Tell the owner when a release is held back
+        if: failure()
+        run: |
+          title="Automatic release stopped"
+          [ -n "$(gh issue list --state open --search "$title in:title" --json number --jq '.[].number')" ] ||
+            gh issue create --title "$title" --body "Nothing was published and devices keep their current version. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

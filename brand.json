@@ -1,0 +1,13 @@
+{
+  "name": "tunnelD",
+  "command": "tunneld",
+  "publisher": "tunnelD",
+  "bundleId": "dev.dnetix.tunneld",
+  "interface": "td0",
+  "managementURL": "https://hub.tunneld.d-netix.dev:443",
+  "website": "https://tunneld.d-netix.dev",
+  "downloads": "https://get.tunneld.d-netix.dev",
+  "docs": "https://tunneld.d-netix.dev/manual",
+  "source": "https://github.com/DamioneJDARBEAU/tunneld",
+  "description": "Private, encrypted networks for the places you look after."
+}

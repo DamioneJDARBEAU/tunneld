@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Makes the update signing keys on this server and prepares the GitHub secret.
+set -euo pipefail
+umask 077
+OUT=${TUNNELD_KEYS:-/opt/tunneld/keys}
+HERE=$(dirname "$(readlink -f "$0")")
+VERSION=0.86.1
+[ ! -e "$OUT/root-key.pem" ] || { echo "  STOP  Keys already exist in $OUT. Nothing was changed."; exit 1; }
+mkdir -p "$OUT"
+echo "Building the key maker from NetBird $VERSION source (a few minutes, once only)"
+${KEY_RUNNER:-docker run --rm -v "$OUT:/out" -v "$HERE:/tool:ro" golang:1.27} bash -c '
+  set -e
+  cd "$(mktemp -d)"
+  git -c advice.detachedHead=false clone -q --depth 1 -b v'"$VERSION"' https://github.com/netbirdio/netbird src
+  (cd src && CGO_ENABLED=0 go build -o ../signer ./client/cmd/signer)
+  "${TOOL:-/tool}/new-keys.sh" ./signer "${DEST:-/out}/new"' > /dev/null
+mv "$OUT"/new/* "$OUT/"; rmdir "$OUT/new"
+# the offline key is left out on purpose
+tar -C "$OUT" -cz root-pub.pem artifact-key.pem artifact-key-pub.pem artifact-key-pub.pem.sig revocation-list.json revocation-list.json.sig | base64 -w0 > "$OUT/github-secret.txt"
+echo "  OK    Keys are in $OUT"
+echo "  OK    The text for GitHub is in $OUT/github-secret.txt"
+echo "  NEXT  Copy root-key.pem to a USB stick, then delete it from this server (manual, step 6)"

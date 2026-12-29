@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+# Runs tunnelD hubs on a VPS that already has Docker and Caddy.
+# Each hub is one fully separate private network: own database, keys, users.
+set -euo pipefail
+umask 077
+
+BASE=${TUNNELD_BASE:-tunneld.d-netix.dev}
+REPO=${TUNNELD_REPO:-DamioneJDARBEAU/tunneld}
+ROOT=${TUNNELD_ROOT:-/opt/tunneld}
+BACKUPS=${TUNNELD_BACKUPS:-/opt/_backups/tunneld}
+CADDYFILE=${CADDYFILE:-/etc/caddy/Caddyfile}
+CADDY_DIR=$(dirname "$CADDYFILE")/tunneld
+CADDY_RELOAD=${CADDY_RELOAD:-systemctl reload caddy}
+SERVER_IMAGE=${SERVER_IMAGE:-netbirdio/netbird-server}
+DASHBOARD_IMAGE=${DASHBOARD_IMAGE:-netbirdio/dashboard:v2.104.0}
+FIRST_VERSION=0.86.1
+CUSTOMER_DELAY=${CUSTOMER_DELAY:-86400}
+IMPORT="import $CADDY_DIR/*.caddy"
+LOG=/tmp/tunneld-caddy.log
+
+say() { printf '%s\n' "$*"; }
+ok() { printf '  OK    %s\n' "$*"; }
+die() { printf '  STOP  %s\n' "$*" >&2; exit 1; }
+hubs() { [ ! -d "$ROOT/hubs" ] || find "$ROOT/hubs" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort; }
+get() { sed -n "s/^$2=//p" "$ROOT/hubs/$1/hub.env"; }
+set_value() { sed -i "s|^$2=.*|$2=$3|" "$ROOT/hubs/$1/hub.env"; }
+compose() { local n=$1; shift; docker compose --progress quiet --project-directory "$ROOT/hubs/$n" --env-file "$ROOT/hubs/$n/hub.env" -p "tunneld-$n" "$@"; }
+need_hub() { [[ ${1:-} =~ ^[a-z][a-z0-9-]*$ ]] && [ -f "$ROOT/hubs/$1/hub.env" ] || die "There is no hub called '${1:-}'. Run: tunneld-hub list"; }
+
+healthy() {
+  local port; port=$(get "$1" PORT)
+  for _ in $(seq "${HEALTH_TRIES:-45}"); do
+    curl -fsS --noproxy '*' -m 3 -o /dev/null "http://127.0.0.1:$port/api/instance" 2>/dev/null && return 0
+    sleep 2
+  done
+  return 1
+}
+
+reload_caddy() {
+  caddy validate --adapter caddyfile --config "$CADDYFILE" >"$LOG" 2>&1 || return 1
+  $CADDY_RELOAD >>"$LOG" 2>&1
+}
+
+saved_ports() { cat "$ROOT"/hubs/*/hub.env 2>/dev/null | sed -n "s/^\($1\)=//p"; }
+free_port() {
+  local p=$1 used; used=$(ss "$2" | awk '{print $4}' | sed 's/.*://'; saved_ports "$3")
+  while grep -qx "$p" <<< "$used"; do p=$((p + 1)); done
+  echo "$p"
+}
+free_tcp() { free_port 8210 -Hltn 'PORT\|DASH_PORT'; }
+free_udp() { free_port 3478 -Hlun STUN_PORT; }
+
+check_dns() {
+  [ -z "${SKIP_DNS:-}" ] || return 0
+  local here there
+  here=$(curl -4fsS -m 10 https://api.ipify.org || true)
+  there=$(getent ahostsv4 "$1" | awk 'NR==1{print $1}')
+  [ -n "$there" ] || die "$1 has no DNS record yet. Add it, wait five minutes and try again."
+  [ -z "$here" ] || [ "$here" = "$there" ] || die "$1 points to $there but this server is $here. On Cloudflare, set the cloud to grey (DNS only)."
+  ok "$1 points to this server"
+}
+
+cmd_check() {
+  say "Checking this server"
+  [ "$(id -u)" = 0 ] || die "Run this as root, or put sudo in front."
+  docker compose version >/dev/null 2>&1 || die "Docker with the compose plugin is missing."
+  ok "Docker is ready"
+  command -v caddy >/dev/null || die "Caddy is missing."
+  caddy validate --adapter caddyfile --config "$CADDYFILE" >"$LOG" 2>&1 || die "Your Caddyfile already has an error. Nothing was changed. See $LOG"
+  ok "Your current Caddy settings are valid"
+  [ "$(df -Pk / | awk 'NR==2{print $4}')" -gt 5000000 ] || die "Less than 5 GB of disk space is free."
+  ok "Enough disk space"
+}
+
+cmd_setup() {
+  cmd_check
+  mkdir -p "$ROOT/hubs" "$ROOT/www/get" "$BACKUPS" "$CADDY_DIR"
+  chmod 755 "$ROOT" "$ROOT/www" "$ROOT/www/get" "$CADDY_DIR"
+  cat > "$CADDY_DIR/_get.caddy" <<C
+get.$BASE {
+	root * $ROOT/www/get
+	file_server
+	header X-Content-Type-Options nosniff
+}
+C
+  chmod 644 "$CADDY_DIR/_get.caddy"
+  if ! grep -qF "$IMPORT" "$CADDYFILE"; then
+    local copy; copy="$BACKUPS/Caddyfile.$(date +%Y%m%d-%H%M%S)"
+    cp -p "$CADDYFILE" "$copy"
+    ok "Saved a copy of your Caddyfile to $copy"
+    printf '\n# >>> tunnelD\n%s\n# <<< tunnelD\n' "$IMPORT" >> "$CADDYFILE"
+    if ! reload_caddy; then
+      cp -p "$copy" "$CADDYFILE"; $CADDY_RELOAD || true
+      die "Caddy refused the new settings, so your old ones were put back. See $LOG"
+    fi
+  else
+    reload_caddy || die "Caddy refused the settings. See $LOG"
+  fi
+  ok "Caddy knows about tunnelD"
+  if [ -d /run/systemd/system ] && [ -z "${SKIP_TIMER:-}" ]; then
+    cat > /etc/systemd/system/tunneld-hub-auto.service <<S
+[Unit]
+Description=Update tunnelD hubs and downloads
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+ExecStart=/usr/local/bin/tunneld-hub auto
+S
+    cat > /etc/systemd/system/tunneld-hub-auto.timer <<S
+[Unit]
+Description=Check for tunnelD updates every night
+
+[Timer]
+OnCalendar=*-*-* 03:40:00
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+S
+    systemctl daemon-reload
+    systemctl enable -q --now tunneld-hub-auto.timer
+    ok "Nightly backup and update check is on"
+  fi
+  say "Setup finished. Next: tunneld-hub add hub"
+}
+
+cmd_add() {
+  local n=${1:-}
+  [[ $n =~ ^[a-z][a-z0-9-]{1,30}$ ]] || die "Use a short name in small letters, for example: tunneld-hub add nutmeg"
+  [[ $n != get && $n != www ]] || die "That name is reserved."
+  [ -d "$ROOT/hubs" ] || die "Run first: tunneld-hub setup"
+  [ ! -e "$ROOT/hubs/$n" ] || die "A hub called $n already exists."
+  local domain="$n.$BASE" port dash stun version=$FIRST_VERSION dir="$ROOT/hubs/$n"
+  check_dns "$domain"
+  [ ! -f "$ROOT/hubs/hub/hub.env" ] || version=$(get hub VERSION)
+  port=$(free_tcp); stun=$(free_udp)
+  mkdir -p "$dir/data"
+  printf 'NAME=%s\nDOMAIN=%s\nVERSION=%s\nPORT=%s\nDASH_PORT=\nSTUN_PORT=%s\nHEALTHY_SINCE=0\nSERVER_IMAGE=%s\nDASHBOARD_IMAGE=%s\n' \
+    "$n" "$domain" "$version" "$port" "$stun" "$SERVER_IMAGE" "$DASHBOARD_IMAGE" > "$dir/hub.env"
+  dash=$(free_tcp); set_value "$n" DASH_PORT "$dash"
+
+  cat > "$dir/docker-compose.yml" <<'Y'
+services:
+  server:
+    image: ${SERVER_IMAGE}:${VERSION}
+    restart: unless-stopped
+    command: ["--config", "/etc/netbird/config.yaml"]
+    environment:
+      NB_DISABLE_GEOLOCATION: "true"
+    ports:
+      - "127.0.0.1:${PORT}:80"
+      - "${STUN_PORT}:${STUN_PORT}/udp"
+    volumes:
+      - ./data:/var/lib/netbird
+      - ./config.yaml:/etc/netbird/config.yaml:ro
+    logging: &logs
+      driver: json-file
+      options: { max-size: 20m, max-file: "3" }
+  dashboard:
+    image: ${DASHBOARD_IMAGE}
+    restart: unless-stopped
+    env_file: ./dashboard.env
+    ports:
+      - "127.0.0.1:${DASH_PORT}:80"
+    logging: *logs
+Y
+  cat > "$dir/config.yaml" <<Y
+server:
+  listenAddress: ":80"
+  exposedAddress: "https://$domain:443"
+  stunPorts:
+    - $stun
+  metricsPort: 9090
+  healthcheckAddress: ":9000"
+  logLevel: "info"
+  logFile: "console"
+  authSecret: "$(openssl rand -hex 32)"
+  dataDir: "/var/lib/netbird"
+  disableAnonymousMetrics: true
+  disableGeoliteUpdate: true
+  auth:
+    issuer: "https://$domain/oauth2"
+    signKeyRefreshEnabled: true
+    sessionCookieEncryptionKey: "$(openssl rand -hex 16)"
+    dashboardRedirectURIs:
+      - "https://$domain/nb-auth"
+      - "https://$domain/nb-silent-auth"
+    cliRedirectURIs:
+      - "http://localhost:53000/"
+  reverseProxy:
+    trustedHTTPProxies:
+      - "172.16.0.0/12"
+      - "192.168.0.0/16"
+  store:
+    engine: "sqlite"
+    encryptionKey: "$(openssl rand -base64 32)"
+Y
+  cat > "$dir/dashboard.env" <<Y
+NETBIRD_MGMT_API_ENDPOINT=https://$domain
+NETBIRD_MGMT_GRPC_API_ENDPOINT=https://$domain
+AUTH_AUDIENCE=netbird-dashboard
+AUTH_CLIENT_ID=netbird-dashboard
+AUTH_CLIENT_SECRET=
+AUTH_AUTHORITY=https://$domain/oauth2
+USE_AUTH0=false
+AUTH_SUPPORTED_SCOPES=openid profile email groups
+AUTH_REDIRECT_URI=/nb-auth
+AUTH_SILENT_REDIRECT_URI=/nb-silent-auth
+NGINX_SSL_PORT=443
+LETSENCRYPT_DOMAIN=none
+Y
+  say "Downloading and starting $n (this can take a few minutes)"
+  if ! compose "$n" up -d --quiet-pull || ! healthy "$n"; then
+    compose "$n" logs --tail 30 server || true
+    compose "$n" down >/dev/null 2>&1 || true
+    mv "$dir" "$BACKUPS/failed-$n-$(date +%s)"
+    die "$n did not start, so it was taken down again. Nothing else was affected."
+  fi
+  ok "$n is running"
+  set_value "$n" HEALTHY_SINCE "$(date +%s)"
+
+  cat > "$CADDY_DIR/$n.caddy" <<C
+$domain {
+	@grpc header Content-Type application/grpc*
+	reverse_proxy @grpc h2c://127.0.0.1:$port
+	@backend path /relay* /ws-proxy/* /api/* /oauth2/*
+	reverse_proxy @backend 127.0.0.1:$port
+	reverse_proxy 127.0.0.1:$dash
+}
+C
+  chmod 644 "$CADDY_DIR/$n.caddy"
+  if ! reload_caddy; then
+    mv "$CADDY_DIR/$n.caddy" "$BACKUPS/refused-$n.caddy"
+    die "Caddy refused the address, so it was taken out again. See $LOG"
+  fi
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    ufw allow "$stun/udp" comment "tunnelD $n" >/dev/null; ok "Firewall opened for UDP $stun"
+  fi
+  say ""
+  say "Ready. Open this NOW and create the owner account, before anyone else can:"
+  say "  https://$domain"
+}
+
+cmd_list() {
+  local n state
+  printf '%-14s %-38s %-9s %-6s %s\n' NAME ADDRESS VERSION UDP STATE
+  for n in $(hubs); do
+    state="NOT RUNNING"; ! HEALTH_TRIES=1 healthy "$n" || state=running
+    printf '%-14s %-38s %-9s %-6s %s\n' "$n" "https://$(get "$n" DOMAIN)" "$(get "$n" VERSION)" "$(get "$n" STUN_PORT)" "$state"
+  done
+}
+
+cmd_backup() {
+  local n=${1:-} file; need_hub "$n"
+  file="$BACKUPS/$n-$(date +%Y%m%d-%H%M%S)-v$(get "$n" VERSION).tar.gz"
+  compose "$n" stop -t 20 server >/dev/null 2>&1
+  if ! tar -C "$ROOT/hubs" -czf "$file" "$n"; then
+    compose "$n" start server >/dev/null 2>&1 || true
+    die "The backup failed. $n was started again."
+  fi
+  compose "$n" start server >/dev/null 2>&1
+  LAST_BACKUP=$file
+  # keep the newest 14 per hub
+  find "$BACKUPS" -maxdepth 1 -type f -name "$n-2*.tar.gz" | sort -r | tail -n +15 | while read -r old; do rm -f -- "${old:?}"; done
+  ok "Backup saved: $file"
+}
+
+cmd_restore() {
+  local n=${1:-} file=${2:-}; need_hub "$n"
+  [ -f "$file" ] || die "Give the backup file, for example: tunneld-hub restore $n $BACKUPS/$n-DATE.tar.gz"
+  tar -tzf "$file" "$n/hub.env" >/dev/null 2>&1 || die "That file is not a backup of $n."
+  compose "$n" down >/dev/null 2>&1 || true
+  mv "$ROOT/hubs/$n" "$BACKUPS/replaced-$n-$(date +%s)"
+  tar -C "$ROOT/hubs" -xzf "$file"
+  compose "$n" up -d --quiet-pull
+  healthy "$n" || die "$n was restored but is not answering. Run: tunneld-hub logs $n"
+  ok "$n is back on version $(get "$n" VERSION)"
+}
+
+cmd_update() {
+  local n=${1:-} v=${2:-} old file; need_hub "$n"
+  [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Give a version, for example: tunneld-hub update $n 0.86.1"
+  old=$(get "$n" VERSION)
+  [ "$v" != "$old" ] || { ok "$n is already on $v"; return 0; }
+  [ "$(printf '%s\n%s\n' "$old" "$v" | sort -V | tail -1)" = "$v" ] || die "$v is older than $old. Use restore to go back."
+  VERSION=$v compose "$n" pull -q server 2>/dev/null || docker image inspect "$(get "$n" SERVER_IMAGE):$v" >/dev/null 2>&1 ||
+    die "Version $v could not be downloaded. $n was not touched."
+  cmd_backup "$n"; file=$LAST_BACKUP
+  set_value "$n" VERSION "$v"
+  if compose "$n" up -d --quiet-pull && healthy "$n"; then
+    set_value "$n" HEALTHY_SINCE "$(date +%s)"
+    ok "$n updated from $old to $v"
+    return 0
+  fi
+  say "  $v is not working on $n, going back to $old"
+  cmd_restore "$n" "$file"
+  return 1
+}
+
+latest_release() { curl -fsS -m 20 "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null | sed -n 's/.*"tag_name": *"v\([0-9.]*\)".*/\1/p' | head -1; }
+
+# Unpacks a release beside the live files. The version file is switched last,
+# so devices never see a version whose files are still arriving.
+sync_downloads() {
+  local v=$1 live="$ROOT/www/get" t
+  [ "$(cat "$live/releases/latest/version" 2>/dev/null || true)" != "$v" ] || return 0
+  t="$ROOT/www/incoming-$v"; mkdir -p "$t"
+  curl -fsSL -m 900 -o "$t/site.tar.gz" "${SITE_URL:-https://github.com/$REPO/releases/download/v$v/site_$v.tar.gz}" || { say "  The $v download did not arrive"; return 1; }
+  tar -C "$t" --no-same-owner -xzf "$t/site.tar.gz" || { say "  The $v download was damaged, keeping the old one"; return 1; }
+  (cd "$t/releases/v$v" && sha256sum --quiet -c "$t/checksums.txt") || { say "  The $v download was damaged, keeping the old one"; return 1; }
+  mkdir -p "$live/releases/latest" "$live/releases/v$v" "$live/signatures"
+  cp -a "$t/releases/v$v/." "$live/releases/v$v/"
+  cp -a "$t/signatures/." "$live/signatures/"
+  chmod -R u=rwX,go=rX "$live"
+  install -m 644 "$t/releases/latest/version" "$live/releases/latest/version.new"
+  mv "$live/releases/latest/version.new" "$live/releases/latest/version"
+  rm -rf -- "${ROOT:?}/www/incoming-${v:?}"
+  ok "Downloads now offer $v"
+}
+
+# Your own hub goes first. Customers follow after it has run well for a day.
+cmd_auto() {
+  local v=${1:-} n failed=0
+  [ -n "$v" ] || v=$(latest_release || true)
+  for n in $(hubs); do [ -n "$v" ] && [ "$(get "$n" VERSION)" != "$v" ] || (cmd_backup "$n") || failed=1; done
+  [ -n "$v" ] || { say "No tunnelD release yet"; return $failed; }
+  [ -n "${SKIP_DOWNLOADS:-}" ] || sync_downloads "$v" || failed=1
+  if [ -f "$ROOT/hubs/hub/hub.env" ]; then
+    [ ! -f "$ROOT/.skip-$v" ] || { say "  $v failed here before, waiting for a newer one"; return $failed; }
+    [ "$(get hub VERSION)" = "$v" ] || (cmd_update hub "$v") || { touch "$ROOT/.skip-$v"; return 1; }
+    [ $(($(date +%s) - $(get hub HEALTHY_SINCE))) -ge "$CUSTOMER_DELAY" ] || { say "  Customers wait until your hub has run $v for a day"; return $failed; }
+  fi
+  for n in $(hubs); do [ "$n" = hub ] || [ "$(get "$n" VERSION)" = "$v" ] || (cmd_update "$n" "$v") || failed=1; done
+  return $failed
+}
+
+cmd_remove() {
+  local n=${1:-}; need_hub "$n"
+  [ "${2:-}" = "--yes" ] || die "This disconnects every device on $n. To go ahead: tunneld-hub remove $n --yes"
+  cmd_backup "$n"
+  compose "$n" down >/dev/null 2>&1
+  mv "$CADDY_DIR/$n.caddy" "$BACKUPS/removed-$n.caddy"; reload_caddy || true
+  mv "$ROOT/hubs/$n" "$BACKUPS/removed-$n-$(date +%s)"
+  ok "$n is off. Its data is kept in $BACKUPS"
+}
+
+usage() {
+  cat <<U
+tunneld-hub check                  look at this server, change nothing
+tunneld-hub setup                  prepare this server (run once)
+tunneld-hub add <name>             create a private network at <name>.$BASE
+tunneld-hub list                   show every hub and whether it is running
+tunneld-hub logs <name>            show the last messages from a hub
+tunneld-hub backup <name>          save a copy now
+tunneld-hub restore <name> <file>  go back to a saved copy
+tunneld-hub update <name> <ver>    update one hub, with automatic undo
+tunneld-hub auto                   what the nightly check runs
+tunneld-hub remove <name> --yes    switch a hub off, keeping its data
+U
+}
+
+case "${1:-}" in
+  check|setup|add|list|backup|restore|update|auto|remove) c=$1; shift; "cmd_$c" "$@" ;;
+  logs) need_hub "${2:-}"; compose "$2" logs --tail 60 ;;
+  *) usage ;;
+esac
