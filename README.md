@@ -8,6 +8,7 @@ This repository holds no copy of NetBird. It holds the tool that turns a NetBird
 |---|---|
 | `brand.json` | Name, addresses and network adapter name. Change the web addresses here before the first release. |
 | `rebrand/` | Rewrites names and addresses. Stops if upstream moved something it relies on. |
+| `apps/` | Builds the Windows, Mac, Linux and Android apps, then installs and opens each one. |
 | `release/` | Creates signing keys, finds new versions, builds, tests and signs. |
 | `server/` | Installs and runs hubs on a VPS with Docker and Caddy. One separate hub per customer. |
 | `brand/` | Logo files and icons. |
