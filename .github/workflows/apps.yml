@@ -129,7 +129,7 @@ jobs:
 
   mac:
     needs: prepare
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with: { path: tunneld }

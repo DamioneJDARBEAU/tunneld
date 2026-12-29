@@ -4,7 +4,7 @@ set -euo pipefail
 OUT=$1; N=$2; ID=dev.dnetix.tunneld
 adb uninstall $ID >/dev/null 2>&1 || true
 adb install "$OUT"/tunneld_*_android.apk
-adb logcat -c
+adb logcat -b crash -c || true
 adb shell monkey -p $ID -c android.intent.category.LAUNCHER 1 >/dev/null
 sleep 20
 adb exec-out screencap -p > "$OUT/android-$N.png"
