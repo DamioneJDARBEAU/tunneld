@@ -5,7 +5,7 @@ umask 077
 OUT=${TUNNELD_KEYS:-/opt/tunneld/keys}
 HERE=$(dirname "$(readlink -f "$0")")
 VERSION=0.86.1
-[ ! -e "$OUT/root-key.pem" ] || { echo "  STOP  Keys already exist in $OUT. Nothing was changed."; exit 1; }
+[ ! -e "$OUT/github-secret.txt" ] || { echo "  STOP  Keys already exist in $OUT. Nothing was changed."; exit 1; }
 mkdir -p "$OUT"
 echo "Building the key maker from NetBird $VERSION source (a few minutes, once only)"
 ${KEY_RUNNER:-docker run --rm -v "$OUT:/out" -v "$HERE:/tool:ro" golang:1.27} bash -c '
@@ -15,8 +15,14 @@ ${KEY_RUNNER:-docker run --rm -v "$OUT:/out" -v "$HERE:/tool:ro" golang:1.27} ba
   (cd src && CGO_ENABLED=0 go build -o ../signer ./client/cmd/signer)
   "${TOOL:-/tool}/new-keys.sh" ./signer "${DEST:-/out}/new"' > /dev/null
 mv "$OUT"/new/* "$OUT/"; rmdir "$OUT/new"
-# the offline key is left out on purpose
-tar -C "$OUT" -cz root-pub.pem artifact-key.pem artifact-key-pub.pem artifact-key-pub.pem.sig revocation-list.json revocation-list.json.sig | base64 -w0 > "$OUT/github-secret.txt"
-echo "  OK    Keys are in $OUT"
+echo "Making the Android key"
+PW=$(openssl rand -hex 24); printf '%s' "$PW" > "$OUT/android-password"
+openssl req -x509 -newkey rsa:3072 -sha256 -days 10950 -nodes -subj "/CN=tunnelD" -keyout "$OUT/a.key" -out "$OUT/a.crt" 2>/dev/null
+openssl pkcs12 -export -name tunneld -inkey "$OUT/a.key" -in "$OUT/a.crt" -out "$OUT/android-key.p12" -passout "file:$OUT/android-password"
+# the master key is left out of the GitHub text on purpose
+tar -C "$OUT" -cz root-pub.pem artifact-key.pem artifact-key-pub.pem artifact-key-pub.pem.sig revocation-list.json revocation-list.json.sig android-key.p12 android-password | base64 -w0 > "$OUT/github-secret.txt"
+tar -C "$OUT" -czf "$OUT/tunneld-master-keys.tgz" root-key.pem root-pub.pem android-key.p12 android-password
+for f in root-key.pem a.key a.crt; do rm -f -- "${OUT:?}/${f:?}"; done
 echo "  OK    The text for GitHub is in $OUT/github-secret.txt"
-echo "  NEXT  Copy root-key.pem to a USB stick, then delete it from this server (manual, step 6)"
+echo "  OK    Your master keys are in $OUT/tunneld-master-keys.tgz"
+echo "  NEXT  Copy the master keys to two USB sticks, then delete them from this server (manual, step 6)"

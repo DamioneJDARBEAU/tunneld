@@ -14,9 +14,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      android: ${{ steps.next.outputs.android }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -28,39 +30,67 @@ jobs:
         run: |
           [ "$HAS_KEYS" = true ] || { echo "No signing keys yet (manual, step 6). Nothing to do."; exit 0; }
           tests/next-version.sh
-          gh api repos/netbirdio/netbird/releases?per_page=40 > releases.json
+          curl -fsS "https://api.github.com/repos/netbirdio/netbird/releases?per_page=40" -H "Authorization: Bearer $GH_TOKEN" > releases.json
+          curl -fsS "https://api.github.com/repos/netbirdio/android-client/releases?per_page=20" -H "Authorization: Bearer $GH_TOKEN" > android.json
           last=$(gh release view --json tagName --jq .tagName 2>/dev/null || echo v0.0.0)
-          echo "version=$(release/next-version.sh "$last" releases.json)" >> "$GITHUB_OUTPUT"
+          echo "version=$(release/next-version.sh "$last" releases.json)" | tee -a "$GITHUB_OUTPUT"
+          echo "android=$(release/next-version.sh 0.0.0 android.json)" | tee -a "$GITHUB_OUTPUT"
+
+  apps:
+    needs: check
+    if: needs.check.outputs.version != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/apps.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+      android: ${{ needs.check.outputs.android }}
+      final: true
+    secrets: inherit
+
+  release:
+    needs: [check, apps]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.check.outputs.version }}
+      ANDROID_APP: ${{ needs.check.outputs.android }}
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
-        if: steps.next.outputs.version != ''
-        with:
-          go-version: stable
-          cache: false
+        with: { go-version: stable, cache: false }
+      - uses: actions/download-artifact@v4
+        with: { path: got }
       - name: Build, test and sign
-        if: steps.next.outputs.version != ''
         env:
           SIGNING_KEYS: ${{ secrets.SIGNING_KEYS }}
-          VERSION: ${{ steps.next.outputs.version }}
         run: |
           sudo apt-get update -q && sudo apt-get install -yq tcpdump iproute2 iputils-ping
-          export KEYS="$RUNNER_TEMP/keys"
+          export KEYS="$RUNNER_TEMP/keys" INSTALLERS="$PWD/got"
           mkdir -m 700 "$KEYS"
           base64 -d <<< "$SIGNING_KEYS" | tar -xz -C "$KEYS"
-          sudo --preserve-env=KEYS,CI env "PATH=$PATH" release/build.sh "$VERSION" out
-          sudo rm -rf "$KEYS"
+          find got -maxdepth 3 -type f | sort
+          sudo --preserve-env=KEYS,CI,INSTALLERS env "PATH=$PATH" release/build.sh "$VERSION" out
           sudo chown -R "$USER" out
+          rm -rf "$KEYS"
       - name: Publish
-        if: steps.next.outputs.version != ''
-        env:
-          VERSION: ${{ steps.next.outputs.version }}
         run: |
           tar -C out -czf "site_$VERSION.tar.gz" releases signatures checksums.txt
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "tunnelD $VERSION" \
-            --notes "Built from NetBird v$VERSION (https://github.com/netbirdio/netbird/tree/v$VERSION) with the rebranding tool in this repository." \
+            --notes "Built from [NetBird v$VERSION](https://github.com/netbirdio/netbird/tree/v$VERSION) and [NetBird for Android v$ANDROID_APP](https://github.com/netbirdio/android-client/tree/v$ANDROID_APP) with the tool in this repository. NetBird GmbH does not make or support tunnelD." \
             out/releases/v"$VERSION"/* out/checksums.txt "site_$VERSION.tar.gz"
-      - name: Tell the owner when a release is held back
-        if: failure()
-        run: |
+
+  held:
+    name: Tell the owner when a release is held back
+    needs: [check, apps, release]
+    if: ${{ failure() }}
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: |
           title="Automatic release stopped"
           [ -n "$(gh issue list --state open --search "$title in:title" --json number --jq '.[].number')" ] ||
-            gh issue create --title "$title" --body "Nothing was published and devices keep their current version. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            gh issue create --title "$title" --body "Nothing was published and devices keep their current version. It tries again within six hours. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

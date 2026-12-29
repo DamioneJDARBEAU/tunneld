@@ -47,9 +47,19 @@ func applyOverlay(root, overlay string) error {
 
 // checkImages stops the build when upstream adds a logo we have not replaced.
 func checkImages(root, overlay string) error {
-	return walk(root, "client/ui/assets", func(_, rel string) error {
+	for _, dir := range []string{"client/ui/assets", "client/ui/frontend/src/assets/img", "client/ui/frontend/src/assets/logos"} {
+		if err := checkImageFolder(root, dir, overlay); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkImageFolder(root, dir, overlay string) error {
+	return walk(root, dir, func(_, rel string) error {
 		name := filepath.Base(rel)
-		if !strings.HasSuffix(name, ".png") || strings.Contains(name, "menu-dot") {
+		ext := filepath.Ext(name)
+		if (ext != ".png" && (ext != ".svg" || strings.HasPrefix(rel, "client/ui/assets/"))) || strings.Contains(name, "menu-dot") {
 			return nil
 		}
 		if _, err := os.Stat(filepath.Join(overlay, rel)); err != nil {

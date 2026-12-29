@@ -208,3 +208,17 @@ func TestOnlyWordingFilesAreTranslated(t *testing.T) {
 		}
 	}
 }
+
+func TestNewUpstreamPictureStopsTheBuild(t *testing.T) {
+	root, over := t.TempDir(), t.TempDir()
+	for _, d := range []string{"client/ui/assets", "client/ui/frontend/src/assets/img", "client/ui/frontend/src/assets/logos"} {
+		os.MkdirAll(filepath.Join(root, d), 0o755)
+	}
+	if err := checkImages(root, over); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(root, "client/ui/frontend/src/assets/img/welcome.png"), nil, 0o644)
+	if err := checkImages(root, over); err == nil {
+		t.Error("a picture we have not redrawn must stop the build")
+	}
+}

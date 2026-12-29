@@ -47,5 +47,21 @@ elif [ -n "${CI:-}" ]; then
   echo "the device test needs root and /dev/net/tun"; exit 1
 fi
 
+if [ -n "${INSTALLERS:-}" ]; then
+  step "installers"
+  # the names on the left are the ones the apps ask for when they update
+  while read -r name file; do
+    # shellcheck disable=SC2086
+    cp "$INSTALLERS"/$file "$REL/$name" || { echo "missing installer: $file"; exit 1; }
+  done <<L
+tunneld_installer_${VERSION}_windows_amd64.exe windows/tunneld_installer_${VERSION}_windows_amd64.exe
+tunneld_${VERSION}_darwin_amd64.pkg mac/out/tunneld_${VERSION}_darwin_universal.pkg
+tunneld_${VERSION}_darwin_arm64.pkg mac/out/tunneld_${VERSION}_darwin_universal.pkg
+tunneld_${VERSION}_linux_amd64.deb linux/out/tunneld_${VERSION}_linux_amd64.deb
+tunneld_${VERSION}_android_phone.apk android/tunneld_*_android_phone.apk
+tunneld_${VERSION}_android_older-phone-or-tv.apk android/tunneld_*_android_older-phone-or-tv.apk
+L
+fi
+
 "$HERE/release/sign.sh" "$VERSION" "$OUT"
 "$HERE/tests/tamper.sh" "$OUT" "$VERSION"

@@ -1,6 +1,11 @@
 name: Build and try the apps
 
 on:
+  workflow_call:
+    inputs:
+      version: { type: string, required: true }
+      android: { type: string, required: true }
+      final: { type: boolean, default: true }
   workflow_dispatch:
     inputs:
       version:
@@ -175,8 +180,7 @@ jobs:
         with: { go-version-file: android/netbird/go.mod, cache-dependency-path: android/netbird/go.sum }
       - name: Build and sign the APK
         env:
-          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SIGNING_KEYS: ${{ secrets.SIGNING_KEYS }}
         run: bash tunneld/apps/android.sh android "$ANDROID_APP" out
       - name: Allow the phone emulator
         run: |
@@ -202,7 +206,7 @@ jobs:
   collect:
     name: Put the apps in a draft release
     needs: [desktop, windows, mac, android]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.final }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write

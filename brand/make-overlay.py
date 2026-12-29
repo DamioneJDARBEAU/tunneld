@@ -72,6 +72,33 @@ write(L + 'netbird-full.svg', d, size(100, 23, svg(100.3, 23, full(0, 0, 23, WHI
 write(L + 'netbird-full-light.svg', d, size(100, 23, svg(100.3, 23, full(0, 0, 23, INK, '#0A8A6B'))))
 write('client/ui/build/appicon.icon/Assets/wails_icon_vector.svg', d, size(1024, 1024, svg(1024, 1024, mark(232, 232, 560, INK, MINT))))
 
+# welcome pictures: where to find the icon on each system
+def menu_picture(system):
+    top = system == 'darwin'
+    rows = ['Connected', 'Disconnect', None, 'default', None, 'Open tunnelD', 'Exit Node', None, 'Settings...', 'Help & Support', None, 'Quit tunnelD']
+    g = ['<defs><linearGradient id="b" x2="0" y2="1"><stop stop-color="#12E0A8"/><stop offset="1" stop-color="#0A8567"/></linearGradient></defs>',
+         '<rect width="584" height="502" fill="url(#b)"/>', f'<g opacity=".16">{mark(-90, 90, 470, INK)}</g>']
+    x, y = (196, 60) if top else (180, 62)
+    h = sum(9 if r is None else 38 for r in rows) + 16
+    g.append(f'<rect x="{x}" y="{y}" width="330" height="{h}" rx="12" fill="#16213F" stroke="#31416F"/>')
+    cy = y + 8
+    for r in rows:
+        if r is None: g.append(f'<path d="M{x + 14} {cy + 4.5}h302" stroke="#31416F"/>'); cy += 9; continue
+        if r == 'Connected': g.append(f'<circle cx="{x + 24}" cy="{cy + 19}" r="7" fill="#2BF0B8"/>')
+        if r in ('default', 'Exit Node', 'Help & Support'): g.append(f'<path d="M{x + 302} {cy + 13}l6 6-6 6" fill="none" stroke="#8FA0CC" stroke-width="2"/>')
+        g.append(f'<text x="{x + 46}" y="{cy + 25.5}" font-family="Inter" font-size="18" fill="#fff">{r.replace("&", "&amp;")}</text>'); cy += 38
+    by = 0 if top else 456
+    g.append(f'<rect y="{by}" width="584" height="46" fill="{INK}"/>')
+    ix = 214 if top else 212
+    g.append(f'<rect x="{ix - 9}" y="{by + 5}" width="44" height="36" rx="8" fill="#31416F"/>' + mark(ix, by + 10, 26, WHITE, MINT))
+    dots = {'darwin': (300, 346, 392), 'windows': (290, 334, 378), 'linux': (290, 334, 378)}[system]
+    g += [f'<circle cx="{d}" cy="{by + 23}" r="8" fill="#8FA0CC" opacity=".7"/>' for d in dots]
+    g.append(f'<text x="560" y="{by + 30}" text-anchor="end" font-family="Inter" font-size="17" fill="#fff">12:20</text>')
+    return ''.join(g)
+for system in ('darwin', 'linux', 'windows'):
+    rel = f'client/ui/frontend/src/assets/img/tray-{system}.png'
+    png(rel, d, menu_picture(system), 584, 502, dims(desk / rel))
+
 a = out / 'android'; R = 'app/src/main/res/'
 for f in sorted((andr / R).rglob('*')):
     rel = str(f.relative_to(andr)); n = f.name
