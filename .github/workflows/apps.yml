@@ -1,0 +1,204 @@
+name: Build and try the apps
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: NetBird version to build from
+        default: 0.86.1
+      android:
+        description: NetBird Android app version
+        default: 0.6.5
+  push:
+    branches: [main]
+    paths: [".github/workflows/apps.yml", "apps/**", "rebrand/**", "brand/overlay/**", "brand.json"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apps-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VERSION: ${{ inputs.version || '0.86.1' }}
+  ANDROID_APP: ${{ inputs.android || '0.6.5' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      preview: ${{ steps.keys.outputs.preview }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache: false }
+      - name: Get the original source
+        run: |
+          git clone -q --depth 1 -b "v$VERSION" https://github.com/netbirdio/netbird src
+          git clone -q --depth 1 --recurse-submodules --shallow-submodules -b "v$ANDROID_APP" https://github.com/netbirdio/android-client android
+      - name: Update keys
+        id: keys
+        env:
+          SIGNING_KEYS: ${{ secrets.SIGNING_KEYS }}
+        run: |
+          mkdir -m 700 keys
+          if [ -n "$SIGNING_KEYS" ]; then
+            base64 -d <<< "$SIGNING_KEYS" | tar -xz -C keys root-pub.pem
+            echo "preview=false" >> "$GITHUB_OUTPUT"
+          else
+            (cd src && CGO_ENABLED=0 go build -o ../signer ./client/cmd/signer)
+            release/new-keys.sh ./signer keys/new > /dev/null
+            mv keys/new/root-pub.pem keys/ && rm -r keys/new
+            echo "preview=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::No signing keys yet. These are preview apps and cannot update themselves."
+          fi
+      - name: Rebrand
+        run: |
+          (cd rebrand && go vet . && go test . && go build -o ../rebrander .)
+          ./rebrander src brand.json keys/root-pub.pem
+          ./rebrander android/netbird brand.json keys/root-pub.pem
+          ./rebrander android brand.json android
+          cp src/client/ui/assets/netbird.png src/client/ui/assets/tunneld.png
+          tar -czf desktop.tgz --exclude=.git -C src .
+          tar -czf android.tgz android
+      - uses: actions/upload-artifact@v4
+        with: { name: source-desktop, path: desktop.tgz, retention-days: 3 }
+      - uses: actions/upload-artifact@v4
+        with: { name: source-android, path: android.tgz, retention-days: 3 }
+
+  desktop:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: tunneld }
+      - uses: actions/download-artifact@v4
+        with: { name: source-desktop }
+      - run: mkdir src && tar -xzf desktop.tgz -C src
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache-dependency-path: src/go.sum }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: pnpm/action-setup@v4
+        with: { version: 11 }
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq libgtk-4-dev libwebkitgtk-6.0-dev libsoup-3.0-dev gcc-mingw-w64-x86-64 xvfb dbus-x11 imagemagick x11-apps
+          go install github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.7.0
+          cd src && go install "github.com/wailsapp/wails/v3/cmd/wails3@$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v3)"
+      - name: Interface
+        run: |
+          cd src/client/ui
+          wails3 generate bindings -clean=true -ts
+          cd frontend && pnpm install --frozen-lockfile && pnpm build
+          ! grep -rlE 'https?://[a-z.]*netbird\.io' dist
+      - name: Programs
+        run: bash tunneld/apps/desktop.sh src "$VERSION" out
+      - name: Install on Linux and open it
+        run: |
+          sudo apt-get install -yq ./out/tunneld_"$VERSION"_linux_amd64.deb
+          sleep 4; systemctl is-active tunneld; tunneld version; tunneld status || true
+          export DISPLAY=:9; Xvfb :9 -screen 0 1100x800x24 & sleep 2
+          dbus-run-session -- timeout 25 tunneld-ui > ui.log 2>&1 &
+          sleep 15; import -window root linux.png || true; tail -20 ui.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: linux, path: "out/*.deb\nlinux.png", retention-days: 14 }
+      - uses: actions/upload-artifact@v4
+        with: { name: windows-programs, path: out/windows, retention-days: 3 }
+
+  windows:
+    needs: desktop
+    runs-on: windows-2022
+    defaults:
+      run: { shell: pwsh }
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: tunneld }
+      - uses: actions/download-artifact@v4
+        with: { name: source-desktop }
+      - uses: actions/download-artifact@v4
+        with: { name: windows-programs, path: programs }
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache: false }
+      - name: Build the installer
+        run: tunneld\apps\windows.ps1 -Version $env:VERSION
+      - name: Install it, check it, remove it
+        run: tunneld\apps\windows-test.ps1 -Version $env:VERSION
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows, path: "*.exe\n*.png", retention-days: 14 }
+
+  mac:
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: tunneld }
+      - uses: actions/download-artifact@v4
+        with: { name: source-desktop }
+      - run: mkdir src && tar -xzf desktop.tgz -C src
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache-dependency-path: src/go.sum }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: pnpm/action-setup@v4
+        with: { version: 11 }
+      - name: Interface
+        run: |
+          cd src && go install "github.com/wailsapp/wails/v3/cmd/wails3@$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v3)"
+          cd client/ui && wails3 generate bindings -clean=true -ts
+          cd frontend && pnpm install --frozen-lockfile && pnpm build
+      - name: Build the package
+        run: bash tunneld/apps/mac.sh src "$VERSION" out
+      - name: Install it and check it
+        run: |
+          sudo installer -pkg out/tunneld_"$VERSION"_darwin_universal.pkg -target /
+          sleep 5; sudo cat /var/log/tunneld/client_post_install.log || true
+          /usr/local/bin/tunneld version; sudo tunneld service status; tunneld status || true
+          codesign -v /Applications/tunnelD.app; pgrep -l tunneld
+          screencapture -x mac.png || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: mac, path: "out/*.pkg\nmac.png", retention-days: 14 }
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: tunneld }
+      - uses: actions/download-artifact@v4
+        with: { name: source-android }
+      - run: tar -xzf android.tgz && echo "JDK=$(sed -n 's/^toolchainVersion=//p' android/gradle/gradle-daemon-jvm.properties)" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "${{ env.JDK || '21' }}" }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: android/netbird/go.mod, cache-dependency-path: android/netbird/go.sum }
+      - name: Build and sign the APK
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: bash tunneld/apps/android.sh android "$ANDROID_APP" out
+      - name: Allow the phone emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Install and open on Android 8
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 26
+          arch: x86_64
+          script: bash tunneld/apps/android-test.sh out 8
+      - name: Install and open on Android 15
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: bash tunneld/apps/android-test.sh out 15
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: android, path: "out/*.apk\nout/*.png\nout/*.txt", retention-days: 14 }

@@ -156,3 +156,44 @@ func TestUpdateKeyMustBeOurs(t *testing.T) {
 		t.Error("our key was not installed")
 	}
 }
+
+func TestAccentColoursAreReplaced(t *testing.T) {
+	got := string(recolour([]byte("--color-netbird-400: #f68330; #F46D1B #89F58431 #26f58431 #ffffff")))
+	if strings.Contains(strings.ToLower(got), "f68330") || strings.Contains(strings.ToLower(got), "f58431") || strings.Contains(strings.ToLower(got), "f46d1b") {
+		t.Errorf("old accent remains: %s", got)
+	}
+	if !strings.Contains(got, "#89"+accent) || !strings.Contains(got, "#ffffff") {
+		t.Errorf("transparency or other colours damaged: %s", got)
+	}
+}
+
+func TestAndroidStringsKeepTheirNames(t *testing.T) {
+	in := `<string name="peer_detail_netbird_ip">NetBird IP</string><string name="u">https://netbird.selfhosted.com:443</string>`
+	want := `<string name="peer_detail_netbird_ip">tunnelD IP</string><string name="u">https://hub.example.dev:443</string>`
+	if got := string(rewriteResources([]byte(in), brand)); got != want {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestAndroidCodeKeepsMarkersAndClassNames(t *testing.T) {
+	in := `a("io.netbird.client.MainActivity"); b("netbird-ssh-password-required"); c("https://api.netbird.io:443"); d("NetBird is not running"); // NetBird`
+	want := `a("io.netbird.client.MainActivity"); b("netbird-ssh-password-required"); c("https://hub.example.dev:443"); d("tunnelD is not running"); // NetBird`
+	if got := string(rewriteFrontendAndNames([]byte(in), brand)); got != want {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestOverlayRefusesFilesUpstreamNoLongerHas(t *testing.T) {
+	root, over := t.TempDir(), t.TempDir()
+	os.WriteFile(filepath.Join(over, "icon.png"), []byte("ours"), 0o644)
+	if err := applyOverlay(root, over); err == nil {
+		t.Fatal("a moved upstream image must stop the build, or the old logo would ship")
+	}
+	os.WriteFile(filepath.Join(root, "icon.png"), []byte("theirs"), 0o644)
+	if err := applyOverlay(root, over); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(root, "icon.png")); string(got) != "ours" {
+		t.Error("image not replaced")
+	}
+}

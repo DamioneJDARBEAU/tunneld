@@ -37,6 +37,7 @@ var textFiles = []string{
 	"release_files/post_install.sh", "release_files/pre_remove.sh",
 	"release_files/ui-post-install.sh", "release_files/darwin-ui-installer.sh",
 	"release_files/darwin-ui-uninstaller.sh",
+	"release_files/darwin_pkg/preinstall", "release_files/darwin_pkg/postinstall",
 }
 
 var frontendText = regexp.MustCompile("\"[^\"\\n]*\"|`[^`]*`")
@@ -233,6 +234,7 @@ func installRootKey(root, keyFile string) error {
 }
 
 func run(root, brandFile, keyFile string) error {
+	overlays := filepath.Join(filepath.Dir(brandFile), "brand", "overlay")
 	raw, err := os.ReadFile(brandFile)
 	if err != nil {
 		return err
@@ -241,7 +243,13 @@ func run(root, brandFile, keyFile string) error {
 	if err := json.Unmarshal(raw, &b); err != nil {
 		return err
 	}
+	if keyFile == "android" {
+		return rebrandAndroid(root, b, filepath.Join(overlays, "android"))
+	}
 	if err := rebrand(root, b); err != nil {
+		return err
+	}
+	if err := rebrandLook(root, b, filepath.Join(overlays, "desktop")); err != nil {
 		return err
 	}
 	if err := installRootKey(root, keyFile); err != nil {
@@ -262,7 +270,7 @@ func run(root, brandFile, keyFile string) error {
 
 func main() {
 	if len(os.Args) != 4 {
-		fmt.Fprintln(os.Stderr, "usage: rebrand <upstream source folder> <brand.json> <root-pub.pem>")
+		fmt.Fprintln(os.Stderr, "usage: rebrand <upstream source folder> <brand.json> <root-pub.pem, or the word android>")
 		os.Exit(2)
 	}
 	if err := run(os.Args[1], os.Args[2], os.Args[3]); err != nil {
