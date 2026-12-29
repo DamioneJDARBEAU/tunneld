@@ -6,8 +6,8 @@ SRC=$(realpath "$1"); V=$2; mkdir -p "$3"; OUT=$(realpath "$3")
 IFS=. read -r MA MI PA <<< "$V"
 cd "$SRC"
 NDK=$(sed -n 's/^readonly NDK_VERSION=//p' build-android-lib.sh)
-yes 2>/dev/null | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK" > /dev/null
-export PATH="$PATH:$(go env GOPATH)/bin"
+{ yes 2>/dev/null || true; } | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK" > /dev/null
+GOBIN_DIR="$(go env GOPATH)/bin"; export PATH="$PATH:$GOBIN_DIR"
 bash build-android-lib.sh "$V"
 K=$(mktemp -d)/key.jks
 if [ -n "${KEYSTORE:-}" ]; then base64 -d <<< "$KEYSTORE" > "$K"

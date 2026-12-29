@@ -202,3 +202,27 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: android, path: "out/*.apk\nout/*.png\nout/*.txt", retention-days: 14 }
+
+  collect:
+    name: Put the apps in a draft release
+    needs: [desktop, windows, mac, android]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: got }
+      - name: Replace the preview
+        run: |
+          rm -rf got/source-* got/windows-programs
+          mkdir up && find got -type f -exec cp {} up/ \;
+          (cd up && sha256sum -- *.exe *.pkg *.deb *.apk > checksums.txt 2>/dev/null || true)
+          for old in $(gh api "repos/$GH_REPO/releases" --jq '.[] | select(.draft and (.name | startswith("Preview"))) | .id'); do
+            gh api -X DELETE "repos/$GH_REPO/releases/$old"
+          done
+          gh release create "preview-$GITHUB_RUN_NUMBER" up/* --draft --prerelease --title "Preview $VERSION" \
+            --notes "Test builds. Not for customers. Uninstall before installing the final apps."
