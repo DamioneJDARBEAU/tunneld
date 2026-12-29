@@ -197,3 +197,14 @@ func TestOverlayRefusesFilesUpstreamNoLongerHas(t *testing.T) {
 		t.Error("image not replaced")
 	}
 }
+
+func TestOnlyWordingFilesAreTranslated(t *testing.T) {
+	for rel, want := range map[string]bool{
+		"app/src/main/res/values/strings.xml": true, "app/src/main/res/values-de/strings.xml": true,
+		"app/src/main/res/values/themes.xml": false, "app/src/main/res/values/colors.xml": false,
+	} {
+		if isWording(rel) != want {
+			t.Errorf("%s: want %v", rel, want)
+		}
+	}
+}

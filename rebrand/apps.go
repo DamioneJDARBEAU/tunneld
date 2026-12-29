@@ -87,7 +87,7 @@ func rebrandAndroid(root string, b Brand, overlay string) error {
 				switch {
 				case strings.HasSuffix(rel, ".java"), strings.HasSuffix(rel, ".kt"):
 					return rewriteFrontendAndNames(src, b), nil
-				case strings.HasSuffix(rel, ".xml") && strings.Contains(rel, "/res/values"):
+				case isWording(rel):
 					src = credit.ReplaceAll(src, []byte("${1}"+b.Name+" is based on NetBird, © NetBird GmbH. Free software under the GNU GPL 3.0.${2}"))
 					return recolour(rewriteResourcesExceptCredit(src, b)), nil
 				case strings.HasSuffix(rel, ".xml"):
@@ -115,6 +115,12 @@ func rebrandAndroid(root string, b Brand, overlay string) error {
 		{"app/src/main/java/io/netbird/client/ui/server/ManagementUrl.java", b.ManagementURL},
 		{"app/build.gradle.kts", "NETBIRD_APPLICATION_ID"},
 	})
+}
+
+// isWording picks the files people read. Themes and styles sit beside them and
+// refer to each other by name, so those names must stay.
+func isWording(rel string) bool {
+	return strings.Contains(rel, "/res/values") && strings.HasPrefix(filepath.Base(rel), "strings") && strings.HasSuffix(rel, ".xml")
 }
 
 var creditLine = regexp.MustCompile(`<string name="about_rights"[^>]*>[^<]*</string>`)

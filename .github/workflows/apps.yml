@@ -16,10 +16,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: apps-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   VERSION: ${{ inputs.version || '0.86.1' }}
   ANDROID_APP: ${{ inputs.android || '0.6.5' }}
